@@ -17,6 +17,7 @@ package qpp
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -148,6 +149,12 @@ func TestPads(t *testing.T) {
 			assert.Equal(t, rpad[pad[j]], byte(j), "not reservable")
 		}
 	}
+}
+
+func TestShuffleDeterministic(t *testing.T) {
+	qpp := NewQPP([]byte("shuffle compatibility vector"), 1)
+	got := fmt.Sprintf("%x", sha256.Sum256(qpp.pads))
+	assert.Equal(t, "ca09f59821079d43d49bf4a907174816fe1bd25b7325abf1fd2ce4c587642160", got)
 }
 
 func TestEncryption(t *testing.T) {
@@ -339,17 +346,111 @@ func TestEncryptionMixedPRNG(t *testing.T) {
 	assert.Equal(t, original, msg, "not equal")
 }
 
+func TestEncryptionBlockBoundaries(t *testing.T) {
+	seed := []byte("block boundary test seed")
+	qpp := NewQPP(seed, 15)
+
+	for size := 0; size <= 33; size++ {
+		original := make([]byte, size)
+		for i := range original {
+			original[i] = byte(i*31 + size)
+		}
+		msg := make([]byte, len(original))
+		copy(msg, original)
+		encRand := CreatePRNG(seed)
+		decRand := CreatePRNG(seed)
+
+		initialState := *encRand
+		qpp.EncryptWithPRNG(msg, encRand)
+		assert.Equal(t, uint8(size%PAD_SWITCH), encRand.count, "size=%d", size)
+		if size == 0 {
+			assert.Equal(t, initialState, *encRand, "empty encryption changed PRNG state")
+		}
+
+		qpp.DecryptWithPRNG(msg, decRand)
+		assert.Equal(t, original, msg, "size=%d", size)
+		assert.Equal(t, *encRand, *decRand, "size=%d: PRNG states differ", size)
+	}
+}
+
+func TestEncryptionStreamingBoundaries(t *testing.T) {
+	seed := []byte("streaming boundary test seed")
+	qpp := NewQPP(seed, 15)
+	original := make([]byte, 40)
+	for i := range original {
+		original[i] = byte(i*17 + 3)
+	}
+	msg := append([]byte(nil), original...)
+	encRand := CreatePRNG(seed)
+	decRand := CreatePRNG(seed)
+
+	offset := 0
+	for _, size := range []int{3, 5, 0, 1, 7, 8, 16} {
+		qpp.EncryptWithPRNG(msg[offset:offset+size], encRand)
+		offset += size
+	}
+	assert.Equal(t, len(msg), offset)
+
+	offset = 0
+	for _, size := range []int{9, 0, 15, 2, 14} {
+		qpp.DecryptWithPRNG(msg[offset:offset+size], decRand)
+		offset += size
+	}
+
+	assert.Equal(t, len(msg), offset)
+	assert.Equal(t, original, msg)
+	assert.Equal(t, *encRand, *decRand)
+}
+
+func TestFastPRNG(t *testing.T) {
+	seed := []byte("fast prng test seed")
+	first := FastPRNG(seed)
+	second := FastPRNG(seed)
+	other := FastPRNG([]byte("different seed"))
+	assert.Equal(t, *first, *second)
+	assert.NotEqual(t, *first, *other)
+
+	qpp := NewQPP(seed, 15)
+	original := []byte("fast PRNG round-trip across a full block")
+	msg := append([]byte(nil), original...)
+	encRand := FastPRNG(seed)
+	decRand := FastPRNG(seed)
+	qpp.EncryptWithPRNG(msg, encRand)
+	qpp.DecryptWithPRNG(msg, decRand)
+	assert.Equal(t, original, msg)
+	assert.Equal(t, *encRand, *decRand)
+}
+
 func TestSeedToChunk(t *testing.T) {
-	seed := "hello quantum world, hello quantum world, hello quantum world"
-	t.Log("long seed, 8 qubit:", seedToChunks([]byte(seed), 8))
-	shortSeed := "hello"
-	t.Log("short seed, 8 qubit", seedToChunks([]byte(shortSeed), 8))
-	t.Log("chunk size:", len(seedToChunks([]byte(seed), 8)))
+	for _, size := range []int{0, 5, 31, 32, 64} {
+		seed := make([]byte, size)
+		for i := range seed {
+			seed[i] = byte(i)
+		}
+
+		chunks := seedToChunks(seed, QUBITS)
+		assert.Len(t, chunks, QPPMinimumPads(QUBITS), "seed size=%d", size)
+		for _, chunk := range chunks {
+			assert.Len(t, chunk, 32, "seed size=%d", size)
+		}
+		assert.Equal(t, chunks, seedToChunks(seed, QUBITS), "seed size=%d", size)
+	}
 }
 
 func TestQPPMinimumSeedLength(t *testing.T) {
-	for i := 1; i < 16; i++ {
-		t.Log(i, "qubit -> minimum seed length(bytes):", QPPMinimumSeedLength(uint8(i)), "Min Pads:", QPPMinimumPads(uint8(i)))
+	tests := []struct {
+		qubits     uint8
+		seedLength int
+		minPads    int
+	}{
+		{qubits: 0, seedLength: 1, minPads: 1},
+		{qubits: 1, seedLength: 1, minPads: 1},
+		{qubits: 2, seedLength: 1, minPads: 1},
+		{qubits: 8, seedLength: 211, minPads: 7},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.seedLength, QPPMinimumSeedLength(tt.qubits), "qubits=%d", tt.qubits)
+		assert.Equal(t, tt.minPads, QPPMinimumPads(tt.qubits), "qubits=%d", tt.qubits)
 	}
 }
 
@@ -365,6 +466,17 @@ func BenchmarkQPP(b *testing.B) {
 	b.SetBytes(int64(len(msg)))
 	for i := 0; i < b.N; i++ {
 		sender.Encrypt(msg)
+	}
+}
+
+func BenchmarkNewQPP(b *testing.B) {
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = NewQPP(seed, 64)
 	}
 }
 

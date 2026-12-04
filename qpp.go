@@ -584,9 +584,11 @@ func shuffle(chunk []byte, pad []byte, padID uint16, blocks []cipher.Block) {
 				block.Encrypt(sum[off:off+aes.BlockSize], sum[off:off+aes.BlockSize])
 			}
 		}
-		bigrand := new(big.Int).SetBytes(sum)
-
-		j := bigrand.Mod(bigrand, big.NewInt(int64(i+1))).Uint64()
+		modulus := uint32(i + 1)
+		j := uint32(0)
+		for _, b := range sum {
+			j = (j<<8 + uint32(b)) % modulus
+		}
 		pad[i], pad[j] = pad[j], pad[i]
 	}
 }
